@@ -33,7 +33,7 @@ mod attr;
 mod content;
 mod inodes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -52,7 +52,7 @@ use fuser::{
 };
 use tracing::{debug, info, trace, warn};
 
-use crate::policy::{PSEUDONYM_PREFIX, PathClass, Policy};
+use crate::policy::{PSEUDONYM_PREFIX, PathClass, Policy, SymlinkMode, resolve_link_target};
 use crate::redact::Redaction;
 use access_log::{Caller, Shown};
 use attr::{file_type, to_attr};
@@ -114,6 +114,17 @@ impl DirStamp {
 
 type DirNames = (DirStamp, Arc<std::collections::HashSet<OsString>>);
 
+/// How `symlinks = "follow"` treats a link.
+enum Follow {
+    /// Served as its target, the canonical path outside the source.
+    Target(PathBuf),
+    /// Leads back to a directory it is reached through (or to one holding
+    /// the source): following it would never end, so it is hidden.
+    Loop,
+    /// An ordinary link (its target is inside the source, or missing).
+    No,
+}
+
 /// Log value for an optional redaction.
 fn redaction_str(r: Option<Redaction>) -> String {
     r.map_or_else(|| "none".to_owned(), |r| r.to_string())
@@ -138,6 +149,12 @@ pub struct PassthroughFs {
     pseudonyms: Mutex<HashMap<PathBuf, PathBuf>>,
     /// Exact entry names per directory, for case-exact lookups.
     dir_names: Mutex<HashMap<PathBuf, DirNames>>,
+    /// Links already warned about for pointing outside the source.
+    external_links: Mutex<HashSet<PathBuf>>,
+    /// `symlinks = "follow"`: mount-relative path of each followed link ->
+    /// its canonical target outside the source. Filled by lookups, which
+    /// the kernel makes for every component before going below it.
+    followed: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 impl PassthroughFs {
@@ -154,11 +171,85 @@ impl PassthroughFs {
             next_fh: AtomicU64::new(1),
             pseudonyms: Mutex::new(HashMap::new()),
             dir_names: Mutex::new(HashMap::new()),
+            external_links: Mutex::new(HashSet::new()),
+            followed: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Real path of `rel`. Followed links on the way are replaced by their
+    /// targets.
     fn real(&self, rel: &Path) -> PathBuf {
-        self.root.join(rel)
+        let followed = self.followed.lock().unwrap();
+        if followed.is_empty() {
+            return self.root.join(rel);
+        }
+
+        let mut real = self.root.clone();
+        let mut prefix = PathBuf::new();
+        for c in rel.components() {
+            prefix.push(c);
+            match followed.get(&prefix) {
+                Some(target) => real.clone_from(target),
+                None => real.push(c),
+            }
+        }
+        real
+    }
+
+    /// Where the entry `rel` itself is: like [`Self::real`], but a followed
+    /// link at `rel` is not replaced by its target.
+    fn location(&self, rel: &Path) -> PathBuf {
+        match (rel.parent(), rel.file_name()) {
+            (Some(parent), Some(name)) => self.real(parent).join(name),
+            _ => self.root.clone(),
+        }
+    }
+
+    fn follows(&self) -> bool {
+        self.policy.symlink_mode() == SymlinkMode::Follow
+    }
+
+    /// `symlinks = "follow"`: decides how the link at `rel` is shown and
+    /// records followed links for [`Self::real`].
+    fn follow(&self, rel: &Path) -> Follow {
+        let target = match fs::canonicalize(self.location(rel)) {
+            Ok(target) if !target.starts_with(&self.root) => target,
+            _ => {
+                self.followed.lock().unwrap().remove(rel);
+                return Follow::No;
+            }
+        };
+
+        let mut followed = self.followed.lock().unwrap();
+
+        // Through a link to a directory holding the source, the source's own
+        // files would appear under other paths, where its rules don't match.
+        let looping = self.root.starts_with(&target)
+            || rel
+                .ancestors()
+                .skip(1)
+                .filter_map(|a| followed.get(a))
+                .any(|above| above.starts_with(&target));
+
+        if looping {
+            followed.remove(rel);
+            drop(followed);
+            if self
+                .external_links
+                .lock()
+                .unwrap()
+                .insert(rel.to_path_buf())
+            {
+                warn!(
+                    path = %Shown(rel), target = %target.display(),
+                    "symlink leads to a directory it is reached through (or that holds the source): hidden (symlinks = \"follow\")"
+                );
+            }
+            return Follow::Loop;
+        }
+
+        followed.insert(rel.to_path_buf(), target.clone());
+        Follow::Target(target)
     }
 
     fn rel_path(&self, ino: INodeNo) -> Result<PathBuf, Errno> {
@@ -175,7 +266,7 @@ impl PassthroughFs {
     /// entries do not resolve at all.
     fn resolve_child(&self, parent: &Path, name: &OsStr) -> Resolved {
         let direct = parent.join(name);
-        if let Ok(md) = fs::symlink_metadata(self.real(&direct)) {
+        if let Ok((md, _)) = self.stat(&direct) {
             // On a case-insensitive source, `.GIT` would open `.git` and
             // slip past every case-sensitive rule. Only exact names count.
             if !self.has_exact_entry(parent, name) {
@@ -194,7 +285,7 @@ impl PassthroughFs {
         // Known from a listing? Verify it still maps to the same name.
         let cached = self.pseudonyms.lock().unwrap().get(&direct).cloned();
         if let Some(real) = cached
-            && let Ok(md) = fs::symlink_metadata(self.real(&real))
+            && let Ok((md, _)) = self.stat(&real)
             && self.policy.is_renamed(&real, md.is_dir())
             && self.policy.pseudonym(&real, md.is_dir()) == name
         {
@@ -207,7 +298,9 @@ impl PassthroughFs {
         };
         for entry in iter.flatten() {
             let child = parent.join(entry.file_name());
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = entry
+                .file_type()
+                .is_ok_and(|t| self.shown_as_dir(&child, t));
             if self.policy.is_renamed(&child, is_dir)
                 && self.policy.pseudonym(&child, is_dir) == name
             {
@@ -246,11 +339,43 @@ impl PassthroughFs {
         found
     }
 
-    /// `lstat` of `rel` plus its policy class.
+    /// `lstat` of `rel` plus its policy class. In follow mode a link that
+    /// leaves the source gives its target's metadata instead.
     fn stat(&self, rel: &Path) -> io::Result<(Metadata, PathClass)> {
-        let md = fs::symlink_metadata(self.real(rel))?;
+        let md = fs::symlink_metadata(self.location(rel))?;
+        self.resolve(rel, md)
+    }
+
+    /// Metadata and class of the entry `rel`, whose own (`lstat`) metadata
+    /// is `md`.
+    fn resolve(&self, rel: &Path, md: Metadata) -> io::Result<(Metadata, PathClass)> {
+        if self.follows() {
+            if !md.file_type().is_symlink() {
+                // It may have been a followed link before.
+                self.followed.lock().unwrap().remove(rel);
+            } else {
+                match self.follow(rel) {
+                    Follow::Target(target) => {
+                        let md = fs::metadata(target)?;
+                        let class = self.policy.classify(rel, md.is_dir());
+                        return Ok((md, class));
+                    }
+                    Follow::Loop => return Ok((md, PathClass::Hidden)),
+                    Follow::No => {}
+                }
+            }
+        }
         let class = self.classify(rel, md.file_type());
         Ok((md, class))
+    }
+
+    /// Whether the entry `rel` of type `ft` is shown as a directory.
+    fn shown_as_dir(&self, rel: &Path, ft: fs::FileType) -> bool {
+        if ft.is_symlink() && self.follows() {
+            self.stat(rel).is_ok_and(|(md, _)| md.is_dir())
+        } else {
+            ft.is_dir()
+        }
     }
 
     /// Policy class of `rel`, whose type is `ft` (symlinks are judged by
@@ -260,11 +385,39 @@ impl PassthroughFs {
             return self.policy.classify(rel, ft.is_dir());
         }
         match fs::read_link(self.real(rel)) {
-            Ok(target) => self.policy.classify_symlink(rel, &target, |t| {
-                fs::symlink_metadata(self.real(t)).is_ok_and(|m| m.is_dir())
-            }),
+            Ok(target) => {
+                let class = self.policy.classify_symlink(rel, &target, |t| {
+                    fs::symlink_metadata(self.real(t)).is_ok_and(|m| m.is_dir())
+                });
+                if class == PathClass::Visible && self.policy.symlink_mode() == SymlinkMode::All {
+                    self.warn_if_external(rel, &target);
+                }
+                class
+            }
             // Can't tell where it points: don't show it.
             Err(_) => PathClass::Hidden,
+        }
+    }
+
+    /// Warns (once per link) that the shown link at `rel` leads outside the
+    /// source, where no rule applies: the reader gets the real files.
+    fn warn_if_external(&self, rel: &Path, target: &Path) {
+        let external = match fs::canonicalize(self.real(rel)) {
+            Ok(real) => !real.starts_with(&self.root),
+            // Dangling: judge by the link text.
+            Err(_) => resolve_link_target(rel, target).is_none(),
+        };
+        if external
+            && self
+                .external_links
+                .lock()
+                .unwrap()
+                .insert(rel.to_path_buf())
+        {
+            warn!(
+                path = %Shown(rel), target = %target.display(),
+                "symlink points outside the source: no rules apply behind it (symlinks = \"all\")"
+            );
         }
     }
 
@@ -563,7 +716,16 @@ impl Filesystem for PassthroughFs {
                 hidden += 1;
                 continue;
             };
-            if self.classify(&child, ft) == PathClass::Hidden {
+            // A followed link is listed as what it points to.
+            let (ft, class) = if ft.is_symlink() && self.follows() {
+                match entry.metadata().and_then(|md| self.resolve(&child, md)) {
+                    Ok((md, class)) => (md.file_type(), class),
+                    Err(_) => (ft, PathClass::Hidden),
+                }
+            } else {
+                (ft, self.classify(&child, ft))
+            };
+            if class == PathClass::Hidden {
                 hidden += 1;
                 continue;
             }

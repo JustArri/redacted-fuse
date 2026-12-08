@@ -13,7 +13,7 @@ cargo build -q || exit 1
 BIN="$PWD/target/debug/redacted-fuse"
 
 T=$(mktemp -d)
-trap 'for m in "$T/mnt" "$T/smnt" "$T/cimnt"; do umount -l "$m" 2>/dev/null || fusermount3 -uz "$m" 2>/dev/null; done
+trap 'for m in "$T/mnt" "$T/smnt" "$T/fmnt" "$T/cimnt"; do umount -l "$m" 2>/dev/null || fusermount3 -uz "$m" 2>/dev/null; done
       umount -l "$T/ci" 2>/dev/null; rm -rf "$T"' EXIT
 cd "$T"
 mkdir -p src/sub/deep mnt
@@ -53,6 +53,12 @@ ln -s ../vendor/lic/x.c src/links/to_empty    # hidden: inside empty dir
 ln -s ../engine/core.c src/links/to_redacted  # kept: shows redacted content
 ln -s ../sub src/links/to_dir                 # kept: internal directory
 ln -s ../proj_x/algo.c src/links/to_renamed   # hidden: target text names proj_x
+# Rules written through a symlinked directory apply to the real path too.
+mkdir -p src/pylib/pkg/__pycache__
+printf 'import os\n' > src/pylib/pkg/mod.py
+printf 'TOKEN = 1\n' > src/pylib/pkg/secret.py
+printf 'pyc' > src/pylib/pkg/__pycache__/mod.pyc
+ln -s pylib/pkg src/pkglink
 
 # --- renamed entries -------------------------------------------------------
 mkdir -p src/proj_x/inner
@@ -73,10 +79,10 @@ printf 'x\n' > src/sub/falcon_util.c
 printf 'int deep;\n' > src/proj_x/inner/deep.h
 
 cat > rules.toml <<'EOF'
-hide   = [".git/", "build/"]
+hide   = [".git/", "build/", "pkglink/__pycache__/"]
 hide_names = ['(?i)falcon']
 empty  = ["vendor/lic/"]
-redact = ["engine/**", "!engine/include/**"]
+redact = ["engine/**", "!engine/include/**", "pkglink/secret.py"]
 max_scan_bytes = 2000000
 rename = ["proj_x/", "!proj_x/README"]
 
@@ -101,7 +107,7 @@ if ! mountpoint -q mnt; then echo "FAIL mount"; cat fuse.log; exit 1; fi
 # --- passthrough -----------------------------------------------------------
 # Everything except hidden entries and the renamed tree (checked separately).
 expected_listing() {
-  (cd src && find . | grep -vE '^\./(\.git|build|proj_x)(/|$)|^\./vendor/lic/|^\./links/(absolute|escape|to_hidden|to_empty|to_renamed)$' | grep -vi '/[^/]*falcon' | sort)
+  (cd src && find . | grep -vE '^\./(\.git|build|proj_x)(/|$)|^\./vendor/lic/|^\./pylib/pkg/__pycache__|^\./links/(absolute|escape|to_hidden|to_empty|to_renamed)$' | grep -vi '/[^/]*falcon' | sort)
 }
 check "listing (minus hidden)" '[ "$(expected_listing)" = "$(cd mnt && find . -not -path "./redacted-*" | sort)" ]'
 check "file content"           '[ "$(cat mnt/a.txt)" = hello ]'
@@ -132,6 +138,10 @@ done
 check "symlink kept: internal" '[ "$(readlink mnt/links/to_redacted)" = ../engine/core.c ]'
 check "symlink to redacted"    '[ "$(cat mnt/links/to_redacted)" = "/* (redacted) */" ]'
 check "symlink to dir"         '[ -f mnt/links/to_dir/main.c ]'
+check "via link: rule hides"   '[ -f mnt/pkglink/mod.py ] && ! [ -e mnt/pkglink/__pycache__ ]'
+check "via link: real path too" '! [ -e mnt/pylib/pkg/__pycache__ ] && ! ls -A mnt/pylib/pkg | grep -q pycache'
+check "via link: rule redacts" '[ "$(cat mnt/pkglink/secret.py)" = "/* (redacted) */" ] && [ "$(cat mnt/pylib/pkg/secret.py)" = "/* (redacted) */" ]'
+check "via link: rewrite logged" 'grep -q "INFO .*pattern \"pkglink/__pycache__/\" goes through a symlink; also applying \"/pylib/pkg/__pycache__/\"" fuse.log'
 check "repointed link hidden"  'ln -sfn /etc/hostname src/links/to_dir && sleep 1.2 && ! readlink mnt/links/to_dir > /dev/null 2>&1'
 
 # --- renamed entries -------------------------------------------------------
@@ -206,12 +216,44 @@ check "log refused: unlink"    'logged unlink /a.txt'
 check "log refused: rename"    'logged rename /a.txt'
 check "log refused: chmod"     'grep -E "op=\"?setattr\"? path=/a.txt .*mode=777" fuse.log | grep -q refused'
 check "log refused: symlink"   'logged symlink /l2'
-check "source untouched"       '[ "$(cat src/a.txt)" = hello ] && [ "$(ls src | wc -l)" = 10 ] && grep -q engine_secret src/engine/core.c'
+check "source untouched"       '[ "$(cat src/a.txt)" = hello ] && [ "$(ls src | wc -l)" = 12 ] && grep -q engine_secret src/engine/core.c'
 
 kill -INT "$PID"
 for _ in $(seq 25); do kill -0 "$PID" 2>/dev/null || break; sleep 0.2; done
 check "SIGINT unmounts"        '! mountpoint -q mnt'
 check "process exited"         '! kill -0 $PID 2>/dev/null'
+
+# --- symlinks = "follow" ---------------------------------------------------
+# Links leaving the source are served as their target, with the rules applied
+# by their path in the mount.
+mkdir -p ext/pkg/__pycache__ ext/pkg/tpl fsrc/sub fmnt
+printf 'public\n' > ext/pkg/mod.py
+printf 'x\n' > ext/pkg/__pycache__/mod.pyc
+printf '{"token":1}\n' > ext/pkg/config.json
+printf 'ok\n// REDACT-BEGIN\nsecret\n// REDACT-END\n' > ext/pkg/code.c
+printf '<p>\n' > ext/pkg/tpl/t.html
+printf 'note\n' > ext/note.txt
+ln -s . ext/pkg/self                       # loop: hidden
+ln -s ../.. ext/pkg/up                     # holds the source: hidden
+ln -s ../../ext/pkg fsrc/sub/pkg           # followed directory
+ln -s ../ext/note.txt fsrc/note            # followed file
+ln -s sub fsrc/inner                       # internal: stays a link
+printf 'f\n' > fsrc/sub/f.txt
+printf 'symlinks = "follow"\nhide = ["__pycache__/", "config.json"]\n' > follow.toml
+"$BIN" --config follow.toml fsrc fmnt > follow.log 2>&1 &
+FPID=$!
+for _ in $(seq 25); do mountpoint -q fmnt && break; sleep 0.2; done
+check "follow: link is a dir"     '[ -d fmnt/sub/pkg ] && ! [ -L fmnt/sub/pkg ]'
+check "follow: content served"    '[ "$(cat fmnt/sub/pkg/mod.py)" = public ] && [ "$(cat fmnt/sub/pkg/tpl/t.html)" = "<p>" ]'
+check "follow: hide applies"      '! [ -e fmnt/sub/pkg/config.json ] && ! [ -e fmnt/sub/pkg/__pycache__ ] && ! ls -A fmnt/sub/pkg | grep -qE "pycache|config"'
+check "follow: markers apply"     '[ "$(cat fmnt/sub/pkg/code.c)" = "$(printf "ok\n/* (redacted) */")" ]'
+check "follow: file link"         '[ -f fmnt/note ] && ! [ -L fmnt/note ] && [ "$(cat fmnt/note)" = note ]'
+check "follow: loops hidden"      '! [ -e fmnt/sub/pkg/self ] && ! [ -e fmnt/sub/pkg/up ]'
+check "follow: loops warned"      '[ "$(grep -c "it is reached through" follow.log)" = 2 ]'
+check "follow: internal link"     '[ "$(readlink fmnt/inner)" = sub ] && [ "$(cat fmnt/inner/f.txt)" = f ]'
+check "follow: re-pointed"        'ln -sfn ../../ext/note.txt fsrc/sub/pkg && sleep 1.2 && [ -f fmnt/sub/pkg ] && [ "$(cat fmnt/sub/pkg)" = note ]'
+kill -INT "$FPID"
+for _ in $(seq 25); do kill -0 "$FPID" 2>/dev/null || break; sleep 0.2; done
 
 # --- shutdown --------------------------------------------------------------
 mkdir -p smnt

@@ -3,7 +3,9 @@
 # Patterns use gitignore syntax, relative to the mounted SOURCE directory.
 # Each path is matched on its own (itself, then its parents; the last
 # matching pattern wins), so "!" re-includes work even under an excluded
-# directory. Precedence: hide > empty > redact > REDACT-FILE > marker blocks
+# directory. A pattern written through a symlinked directory inside the
+# source (lib/x, with lib -> vendor/lib) also applies to the real path.
+# Precedence: hide > empty > redact > REDACT-FILE > marker blocks
 # > redact_content patterns.
 # Unknown keys are errors, so a typo can't silently expose anything.
 #
@@ -113,7 +115,13 @@ rename_keep_extension = true
 #                is not hidden and doesn't pass through a renamed entry
 #                (absolute and escaping links are hidden)
 #   "hide"     - no symlinks at all
-#   "all"      - every symlink
+#   "all"      - every symlink; behind links that leave the source no
+#                rules apply (each such link is warned about once)
+#   "follow"   - links that leave the source show as the folder or file
+#                they point to, served through the mount: the rules apply
+#                behind them, matched by their path in the mount
+#                (e.g. "submodules/cars/config.json"); other links as in
+#                "internal"
 symlinks = "internal"
 
 # Files larger than this are not scanned for markers (path rules still apply).
