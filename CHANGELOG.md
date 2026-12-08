@@ -5,6 +5,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 ## [Unreleased]
 ### Added
+ - `symlinks = "follow"`: links that leave the source are served as the directory or file they point to, so the hide, redact and marker rules apply behind them (matched by their path in the mount). Links that loop back are hidden.
  - Warning (once per link) when `symlinks = "all"` shows a link that points outside the source, where no rules apply.
  - Startup log line for each rule rewritten to its real path.
 

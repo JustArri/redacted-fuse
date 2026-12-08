@@ -117,6 +117,11 @@ rename_keep_extension = true
 #   "hide"     - no symlinks at all
 #   "all"      - every symlink; behind links that leave the source no
 #                rules apply (each such link is warned about once)
+#   "follow"   - links that leave the source show as the folder or file
+#                they point to, served through the mount: the rules apply
+#                behind them, matched by their path in the mount
+#                (e.g. "submodules/cars/config.json"); other links as in
+#                "internal"
 symlinks = "internal"
 
 # Files larger than this are not scanned for markers (path rules still apply).

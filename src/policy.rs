@@ -11,7 +11,7 @@
 //! redact = ["src/engine/**", "!src/engine/include/**"]
 //! # Listed under a keyed-hash pseudonym instead of the real name.
 //! rename = ["src/engine/"]
-//! # Which symlinks are shown: "internal" (default), "hide" or "all".
+//! # Which symlinks are shown: "internal" (default), "hide", "all" or "follow".
 //! symlinks = "internal"
 //!
 //! [markers]
@@ -38,6 +38,9 @@
 //! against the link's directory, stays inside the tree and is not hidden.
 //! (Following a kept link still goes through the mount, so the target's own
 //! rules apply: a link to a redacted file shows redacted content.)
+//! In `follow` mode a link whose target is outside the tree is not shown as
+//! a link: the mount serves the target's content under the link's path, and
+//! rules are matched against that path (`submodules/cars/config.json`).
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -113,6 +116,10 @@ redact_content) can opt out with (?i); gitignore patterns and markers can't.
   #   "hide"               - no symlinks at all
   #   "all"                - every symlink; no rules apply behind links
   #                          that leave SOURCE (warned once per link)
+  #   "follow"             - links that leave SOURCE show as the folder or
+  #                          file they point to, with the rules applied by
+  #                          their path in the mount; other links as in
+  #                          "internal"
   symlinks = "internal"
 
   # Files larger than this are not scanned for markers (default 8 MiB).
@@ -271,6 +278,10 @@ pub enum SymlinkMode {
     Hide,
     /// Every symlink, whatever it points to.
     All,
+    /// Links that leave the tree are shown as the directory or file they
+    /// point to, served through the mount so the rules apply behind them;
+    /// links inside the tree are judged as in `Internal`.
+    Follow,
 }
 
 /// Resolves `target` (a symlink's content) against the directory of the
@@ -600,7 +611,9 @@ impl Policy {
         match self.symlinks {
             SymlinkMode::All => PathClass::Visible,
             SymlinkMode::Hide => PathClass::Hidden,
-            SymlinkMode::Internal => match resolve_link_target(rel, target) {
+            // Links leaving the tree never get here in follow mode: the
+            // filesystem serves their target instead.
+            SymlinkMode::Internal | SymlinkMode::Follow => match resolve_link_target(rel, target) {
                 None => PathClass::Hidden,
                 Some(t) => {
                     let is_dir = target_is_dir(&t);
@@ -830,6 +843,17 @@ mod tests {
         assert_eq!(link(&hide, "l", "a.txt", false), PathClass::Hidden);
         let all = policy(r#"symlinks = "all""#);
         assert_eq!(link(&all, "l", "/etc/hostname", false), PathClass::Visible);
+        // Outside links are served by the filesystem; links that reach
+        // the policy are judged as internal ones.
+        let follow = policy(r#"symlinks = "follow""#);
+        assert_eq!(
+            link(&follow, "sub/l", "../a.txt", false),
+            PathClass::Visible
+        );
+        assert_eq!(
+            link(&follow, "l", "/etc/hostname", false),
+            PathClass::Hidden
+        );
         assert!(toml::from_str::<Config>(r#"symlinks = "some""#).is_err());
     }
 

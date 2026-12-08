@@ -13,7 +13,7 @@ cargo build -q || exit 1
 BIN="$PWD/target/debug/redacted-fuse"
 
 T=$(mktemp -d)
-trap 'for m in "$T/mnt" "$T/smnt" "$T/cimnt"; do umount -l "$m" 2>/dev/null || fusermount3 -uz "$m" 2>/dev/null; done
+trap 'for m in "$T/mnt" "$T/smnt" "$T/fmnt" "$T/cimnt"; do umount -l "$m" 2>/dev/null || fusermount3 -uz "$m" 2>/dev/null; done
       umount -l "$T/ci" 2>/dev/null; rm -rf "$T"' EXIT
 cd "$T"
 mkdir -p src/sub/deep mnt
@@ -222,6 +222,38 @@ kill -INT "$PID"
 for _ in $(seq 25); do kill -0 "$PID" 2>/dev/null || break; sleep 0.2; done
 check "SIGINT unmounts"        '! mountpoint -q mnt'
 check "process exited"         '! kill -0 $PID 2>/dev/null'
+
+# --- symlinks = "follow" ---------------------------------------------------
+# Links leaving the source are served as their target, with the rules applied
+# by their path in the mount.
+mkdir -p ext/pkg/__pycache__ ext/pkg/tpl fsrc/sub fmnt
+printf 'public\n' > ext/pkg/mod.py
+printf 'x\n' > ext/pkg/__pycache__/mod.pyc
+printf '{"token":1}\n' > ext/pkg/config.json
+printf 'ok\n// REDACT-BEGIN\nsecret\n// REDACT-END\n' > ext/pkg/code.c
+printf '<p>\n' > ext/pkg/tpl/t.html
+printf 'note\n' > ext/note.txt
+ln -s . ext/pkg/self                       # loop: hidden
+ln -s ../.. ext/pkg/up                     # holds the source: hidden
+ln -s ../../ext/pkg fsrc/sub/pkg           # followed directory
+ln -s ../ext/note.txt fsrc/note            # followed file
+ln -s sub fsrc/inner                       # internal: stays a link
+printf 'f\n' > fsrc/sub/f.txt
+printf 'symlinks = "follow"\nhide = ["__pycache__/", "config.json"]\n' > follow.toml
+"$BIN" --config follow.toml fsrc fmnt > follow.log 2>&1 &
+FPID=$!
+for _ in $(seq 25); do mountpoint -q fmnt && break; sleep 0.2; done
+check "follow: link is a dir"     '[ -d fmnt/sub/pkg ] && ! [ -L fmnt/sub/pkg ]'
+check "follow: content served"    '[ "$(cat fmnt/sub/pkg/mod.py)" = public ] && [ "$(cat fmnt/sub/pkg/tpl/t.html)" = "<p>" ]'
+check "follow: hide applies"      '! [ -e fmnt/sub/pkg/config.json ] && ! [ -e fmnt/sub/pkg/__pycache__ ] && ! ls -A fmnt/sub/pkg | grep -qE "pycache|config"'
+check "follow: markers apply"     '[ "$(cat fmnt/sub/pkg/code.c)" = "$(printf "ok\n/* (redacted) */")" ]'
+check "follow: file link"         '[ -f fmnt/note ] && ! [ -L fmnt/note ] && [ "$(cat fmnt/note)" = note ]'
+check "follow: loops hidden"      '! [ -e fmnt/sub/pkg/self ] && ! [ -e fmnt/sub/pkg/up ]'
+check "follow: loops warned"      '[ "$(grep -c "it is reached through" follow.log)" = 2 ]'
+check "follow: internal link"     '[ "$(readlink fmnt/inner)" = sub ] && [ "$(cat fmnt/inner/f.txt)" = f ]'
+check "follow: re-pointed"        'ln -sfn ../../ext/note.txt fsrc/sub/pkg && sleep 1.2 && [ -f fmnt/sub/pkg ] && [ "$(cat fmnt/sub/pkg)" = note ]'
+kill -INT "$FPID"
+for _ in $(seq 25); do kill -0 "$FPID" 2>/dev/null || break; sleep 0.2; done
 
 # --- shutdown --------------------------------------------------------------
 mkdir -p smnt

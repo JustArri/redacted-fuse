@@ -23,7 +23,9 @@ redacted-fuse -c redact.toml ~/src/project /mnt/project-redacted
   - with a `REDACT-FILE` marker for the whole file;
   - with regex rules, for files that can't carry markers (README, docs, …).
 - **Symlinks:** by default only links that stay inside the source and don't
-  lead to hidden or renamed entries are shown.
+  lead to hidden or renamed entries are shown. With `symlinks = "follow"`,
+  links that leave the source are served as the folder or file they point
+  to, with the rules applied.
 - **Access log:** every lookup, open, read and refused write, with the
   calling process.
 
@@ -91,6 +93,17 @@ the source still works: with `lib -> vendor/lib`, `lib/internal/` is also
 applied as `/vendor/lib/internal/`. Each rewrite is logged at startup.
 Links are resolved once, at mount time.
 
+A link that leaves the source (for example `submodules/cars ->
+../../../git/cars`) can't be judged that way: the kernel follows it outside
+the mount, so with `symlinks = "all"` the reader gets the real files, and in
+a sandbox that only sees the mount the link leads nowhere. With
+`symlinks = "follow"` the mount serves such a link as the directory or file
+it points to, and the rules match its path in the mount:
+`submodules/cars/config.json` is hidden by `config.json`, and
+`submodules/cars/static/` can be named directly. Links inside the source
+behave as in `internal`. A link that leads back to a directory it is reached
+through, or to one that holds the source, is hidden and warned about.
+
 ```toml
 # Not listed; "No such file" on access.
 hide = [".git/", "build/", "*.o"]
@@ -109,7 +122,7 @@ rename = ["src/engine/"]
 rename_keep_extension = true
 # rename_key = "<64 hex chars>"  # stable pseudonyms across mounts
 
-symlinks = "internal"            # or "hide" / "all"
+symlinks = "internal"            # or "hide" / "all" / "follow"
 max_scan_bytes = 8388608         # larger files are not scanned (see below)
 
 [[redact_content]]               # repeat for more rules; they run in order
@@ -220,7 +233,8 @@ are warnings.
 - The agent must not be able to reach the real source directory. Run it in a
   sandbox or container that only sees the mountpoint.
 - With `symlinks = "all"`, no rules apply behind links that point outside
-  the source; each such link is warned about once.
+  the source; each such link is warned about once. Use `symlinks = "follow"`
+  to apply the rules there.
 - Hard links inside the source that point to a redacted file elsewhere show
   its real content under the other name.
 - Names that appear inside file contents (`#include` paths, comments) are
