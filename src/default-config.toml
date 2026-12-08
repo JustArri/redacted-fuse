@@ -1,0 +1,148 @@
+# redacted-fuse config (written by --create-default-config).
+#
+# Patterns use gitignore syntax, relative to the mounted SOURCE directory.
+# Each path is matched on its own (itself, then its parents; the last
+# matching pattern wins), so "!" re-includes work even under an excluded
+# directory. Precedence: hide > empty > redact > REDACT-FILE > marker blocks
+# > redact_content patterns.
+# Unknown keys are errors, so a typo can't silently expose anything.
+#
+# Keep this file OUTSIDE the source directory: it tells a reader exactly
+# what is hidden. (If it is inside, the mount hides it automatically.)
+
+# Gone entirely: not listed, "No such file" on access.
+hide = [
+  # Version control: history contains every past version of redacted code,
+  # compressed, where marker scanning can't see it.
+  ".git/",
+  ".hg/",
+  ".svn/",
+  ".jj/",
+  ".bzr/",
+
+  # Compiled code and libraries: disassembly reveals redacted code.
+  "*.o",
+  "*.obj",
+  "*.a",
+  "*.lib",
+  "*.so",
+  "*.so.*",
+  "*.dylib",
+  "*.dll",
+  "*.exe",
+  "*.pdb",
+  "*.ko",
+  "*.pyc",
+  "__pycache__/",
+  "*.class",
+
+  # Coverage data and code indexes: contain source excerpts or symbols.
+  "*.gcno",
+  "*.gcda",
+  ".ccls-cache/",
+  ".clangd/",
+  ".cache/clangd/",
+  "GPATH",
+  "GRTAGS",
+  "GTAGS",
+  "cscope.*",
+
+  # Editor swap and backup files: copies of whatever was being edited.
+  "*.swp",
+  "*.swo",
+  "*~",
+  ".#*",
+  "#*#",
+
+  # Secrets.
+  ".env",
+  ".env.*",
+  "!.env.example",
+  "*.pem",
+  "*.key",
+  "id_rsa*",
+  "id_ed25519*",
+
+  # Build output directories. Not hidden by default because hiding them can
+  # break builds inside the mount; uncomment the ones your project uses if
+  # they may contain artifacts built from redacted code.
+  # "build/",
+  # "out/",
+  # "dist/",
+  # "target/",
+]
+
+# Also hidden: any file or directory whose NAME matches one of these regexes
+# (and everything below a matching directory). Each name is matched on its
+# own, unanchored; case-sensitive unless the pattern starts with (?i).
+hide_names = [
+  # '(?i)falcon',     # any name containing "falcon", any case
+  # '^secret_',       # names starting with "secret_"
+]
+
+# Directory is listed but has no entries (a matching file is redacted).
+empty = [
+  # "vendor/licensed/",
+]
+
+# Listed with real names, but each file's whole content is replaced.
+# Tip for C: redact the implementation but keep the public headers.
+redact = [
+  # "src/engine/**",
+  # "!src/engine/include/**",
+]
+
+# Listed under a pseudonym (redacted-<12 hex>[.ext]) instead of the real
+# name; a matching directory renames everything below it too. Looking up the
+# real name gives "No such file". Content is unaffected: combine with
+# `redact` to hide it as well.
+rename = [
+  # "src/engine/",
+  # "!src/engine/include/",
+]
+rename_keep_extension = true
+
+# Pseudonyms are a keyed hash of the real path, so they can't be reversed by
+# hashing guessed names. Without a key a random one is used per mount (names
+# change on every mount); set one to keep them stable. Treat it as a secret:
+#   openssl rand -hex 32
+# rename_key = ""
+
+# Which symlinks are shown:
+#   "internal" - only links whose target stays inside the source directory,
+#                is not hidden and doesn't pass through a renamed entry
+#                (absolute and escaping links are hidden)
+#   "hide"     - no symlinks at all
+#   "all"      - every symlink
+symlinks = "internal"
+
+# Files larger than this are not scanned for markers (path rules still apply).
+# If [[redact_content]] rules apply to such a file, it is served fully
+# redacted instead (fail closed), with a warning in the log.
+max_scan_bytes = 8388608  # 8 MiB
+
+# Regex replacements, for files where markers can't be used (README, docs,
+# generated files). Repeat the [[redact_content]] block for more rules; they
+# run in order, after marker blocks. `^`/`$` match at line boundaries; add
+# (?s) to let `.` cross lines. `files` is required. The replacement defaults
+# to "(redacted)"; $1 / ${name} insert groups, $$ is a literal "$".
+#
+# [[redact_content]]
+# files = ["README*", "docs/**/*.md"]
+# pattern = '(?i)project\s+falcon'
+# replacement = "(redacted)"
+#
+# Whole markdown section, up to the next "## " heading:
+# [[redact_content]]
+# files = ["README*"]
+# pattern = '(?s)^## Engine internals\n.*?(?:^## |\z)'
+# replacement = "## Engine internals\n(redacted)\n\n## "
+
+# In-file markers. A marker must be the only content of its line, optionally
+# inside a comment (//, /* */, #, --, ;).
+[markers]
+begin = "REDACT-BEGIN"                    # starts a redacted block
+end   = "REDACT-END"                      # ends it (inclusive)
+file  = "REDACT-FILE"                     # in the first 4 KiB: whole file
+block_replacement = "/* (redacted) */"    # replaces each block, on one line
+file_replacement  = "/* (redacted) */\n"  # entire content of redacted files
