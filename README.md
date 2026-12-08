@@ -85,6 +85,12 @@ Every key is optional, and unknown keys are errors. Path patterns use
 gitignore syntax relative to the source; the last matching pattern wins, and
 `!` re-includes.
 
+Reads through a symlink are judged by the real path, because the kernel
+follows links itself. A pattern written through a symlinked directory inside
+the source still works: with `lib -> vendor/lib`, `lib/internal/` is also
+applied as `/vendor/lib/internal/`. Each rewrite is logged at startup.
+Links are resolved once, at mount time.
+
 ```toml
 # Not listed; "No such file" on access.
 hide = [".git/", "build/", "*.o"]
@@ -213,6 +219,8 @@ are warnings.
 
 - The agent must not be able to reach the real source directory. Run it in a
   sandbox or container that only sees the mountpoint.
+- With `symlinks = "all"`, no rules apply behind links that point outside
+  the source; each such link is warned about once.
 - Hard links inside the source that point to a redacted file elsewhere show
   its real content under the other name.
 - Names that appear inside file contents (`#include` paths, comments) are

@@ -25,6 +25,9 @@
 //! Patterns use gitignore syntax relative to the source root, but each path
 //! is matched on its own (itself first, then its parents; the last matching
 //! pattern wins), so `!` re-includes work even under an excluded directory.
+//! Rules are matched against real paths: an anchored pattern written through
+//! a symlinked directory (`lib/x` with `lib -> vendor/lib`) is also
+//! applied to the real path (`/vendor/lib/x`).
 //!
 //! Precedence: hide > empty > redact > `REDACT-FILE` marker > marker blocks
 //! > `[[redact_content]]` regex rules (for files that can't carry markers).
@@ -42,6 +45,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
+use tracing::info;
 
 /// Default upper bound on file size scanned for markers.
 const DEFAULT_MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
@@ -74,6 +78,9 @@ redact_content) can opt out with (?i); gitignore patterns and markers can't.
   # Patterns use gitignore syntax, relative to SOURCE. Each path is matched on
   # its own (itself, then its parents; the last matching pattern wins), so
   # "!" re-includes work even under an excluded directory.
+  # Reads through a symlink are judged by the real path, so a pattern written
+  # through a symlinked directory inside SOURCE (lib/x, with
+  # lib -> vendor/lib) is also applied as /vendor/lib/x (logged at startup).
 
   # Gone entirely: not listed, "No such file" on access.
   hide = [".git/", "build/", "*.o"]
@@ -104,7 +111,8 @@ redact_content) can opt out with (?i); gitignore patterns and markers can't.
   #                          is not hidden and doesn't pass through a
   #                          renamed entry
   #   "hide"               - no symlinks at all
-  #   "all"                - every symlink
+  #   "all"                - every symlink; no rules apply behind links
+  #                          that leave SOURCE (warned once per link)
   symlinks = "internal"
 
   # Files larger than this are not scanned for markers (default 8 MiB).
@@ -391,14 +399,76 @@ fn compile_name_patterns(patterns: &[String]) -> Result<regex::bytes::RegexSet> 
     regex::bytes::RegexSet::new(patterns).context("compiling hide_names")
 }
 
+/// Compiles gitignore `patterns` for `root`. A pattern written through a
+/// symlinked directory inside `root` is followed by the same pattern for the
+/// real path (see [`through_symlinks`]), so it keeps its place in the
+/// last-match-wins order.
 fn compile(root: &Path, key: &str, patterns: &[String]) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root);
     for p in patterns {
         b.add_line(None, p)
             .with_context(|| format!("invalid `{key}` pattern {p:?}"))?;
+        if let Some(real) = through_symlinks(root, p) {
+            info!("`{key}` pattern {p:?} goes through a symlink; also applying {real:?}");
+            b.add_line(None, &real)
+                .with_context(|| format!("invalid `{key}` pattern {real:?} (from {p:?})"))?;
+        }
     }
     b.build()
         .with_context(|| format!("compiling `{key}` patterns"))
+}
+
+/// Escapes gitignore glob characters so `s` matches literally.
+fn escape_glob(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '*' | '?' | '[' | ']' | '!' | '\\' | '#' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect()
+}
+
+/// The kernel resolves symlinks itself: a read of `link/x` reaches us as
+/// `target/x`, so a rule written as `link/x` would never match. If the
+/// leading literal directories of the anchored `pattern` pass through a
+/// symlink that stays inside `root` (which must be canonical), returns the
+/// same pattern for the real path. Unanchored patterns (`build/`,
+/// `*.o`) match at any depth and need no rewrite.
+fn through_symlinks(root: &Path, pattern: &str) -> Option<String> {
+    let (neg, body) = match pattern.strip_prefix('!') {
+        Some(b) => ("!", b),
+        None => ("", pattern),
+    };
+    if body.starts_with('#') || !body.trim_end_matches('/').contains('/') {
+        return None;
+    }
+    let comps: Vec<&str> = body.strip_prefix('/').unwrap_or(body).split('/').collect();
+    // Directories traversed by the pattern: every component but the last
+    // one; the entry itself (even a symlink) is matched where it is.
+    let last = comps.iter().rposition(|c| !c.is_empty())?;
+    let is_literal = |c: &&&str| {
+        !c.is_empty() && **c != "." && **c != ".." && !c.contains(['*', '?', '[', '\\'])
+    };
+    let literal = comps[..last].iter().take_while(is_literal).count();
+    // The longest literal prefix that exists decides.
+    for k in (1..=literal).rev() {
+        let lexical: PathBuf = comps[..k].iter().collect();
+        let Ok(canon) = fs::canonicalize(root.join(&lexical)) else {
+            continue;
+        };
+        // Leaving the source: no rule can apply there.
+        let real = canon.strip_prefix(root).ok()?;
+        if real == lexical {
+            return None;
+        }
+        let rest = comps[k..].join("/");
+        return Some(if real.as_os_str().is_empty() {
+            format!("{neg}/{rest}")
+        } else {
+            format!("{neg}/{}/{rest}", escape_glob(&real.to_string_lossy()))
+        });
+    }
+    None
 }
 
 impl Policy {
@@ -418,17 +488,11 @@ impl Policy {
 
         let mut hide = config.hide.clone();
         // Anchored, escaped exact paths.
-        hide.extend(extra_hidden.iter().map(|p| {
-            let s = p.to_string_lossy();
-            let escaped: String = s
-                .chars()
-                .flat_map(|c| match c {
-                    '*' | '?' | '[' | ']' | '!' | '\\' | '#' => vec!['\\', c],
-                    c => vec![c],
-                })
-                .collect();
-            format!("/{escaped}")
-        }));
+        hide.extend(
+            extra_hidden
+                .iter()
+                .map(|p| format!("/{}", escape_glob(&p.to_string_lossy()))),
+        );
 
         Ok(Self {
             hide: compile(root, "hide", &hide)?,
@@ -456,6 +520,10 @@ impl Policy {
     /// A policy that exposes everything (markers still apply).
     pub fn passthrough(root: &Path) -> Self {
         Self::new(root, Config::default(), &[]).expect("default config is valid")
+    }
+
+    pub fn symlink_mode(&self) -> SymlinkMode {
+        self.symlinks
     }
 
     pub fn markers(&self) -> &Markers {
@@ -1022,5 +1090,86 @@ mod tests {
     fn marker_validation() {
         let config: Config = toml::from_str("[markers]\nbegin = \"X\"\nend = \"X\"").unwrap();
         assert!(Policy::new(Path::new("/src"), config, &[]).is_err());
+    }
+
+    /// A canonical temp tree: real/pkg/__pycache__, pkglink -> real/pkg,
+    /// up -> . (the root), out -> outside the tree.
+    fn symlink_tree() -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "redacted-fuse-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/real/pkg/__pycache__")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        let root = base.join("src").canonicalize().unwrap();
+        symlink("real/pkg", root.join("pkglink")).unwrap();
+        symlink(".", root.join("up")).unwrap();
+        symlink("../outside", root.join("out")).unwrap();
+        root
+    }
+
+    #[test]
+    fn patterns_through_symlinks_are_rewritten() {
+        let root = symlink_tree();
+        let t = |p: &str| through_symlinks(&root, p);
+        assert_eq!(
+            t("pkglink/__pycache__/").as_deref(),
+            Some("/real/pkg/__pycache__/")
+        );
+        assert_eq!(
+            t("/pkglink/**/*.pyc").as_deref(),
+            Some("/real/pkg/**/*.pyc")
+        );
+        assert_eq!(t("!pkglink/keep.c").as_deref(), Some("!/real/pkg/keep.c"));
+        // Missing deeper directories: the existing prefix decides.
+        assert_eq!(t("pkglink/new/x").as_deref(), Some("/real/pkg/new/x"));
+        // Chains and links to the root.
+        assert_eq!(t("up/pkglink/x").as_deref(), Some("/real/pkg/x"));
+        assert_eq!(t("up/x").as_deref(), Some("/x"));
+        // No rewrite: unanchored, no symlink, the link itself, globs first,
+        // or leaving the tree.
+        for p in [
+            "__pycache__/",
+            "*.pyc",
+            "real/pkg/x",
+            "pkglink",
+            "/pkglink/",
+            "*/pkglink/x",
+            "**/pkglink/x",
+            "out/x",
+            "# pkglink/x",
+        ] {
+            assert_eq!(t(p), None, "{p}");
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn rules_through_symlinks_apply_to_the_real_path() {
+        let root = symlink_tree();
+        let config: Config = toml::from_str(
+            r#"
+            hide = ["pkglink/__pycache__/"]
+            redact = ["pkglink/**", "!pkglink/open.c"]
+            [[redact_content]]
+            files = ["pkglink/*.md"]
+            pattern = "x"
+            "#,
+        )
+        .unwrap();
+        let p = Policy::new(&root, config, &[]).unwrap();
+        let c = |path: &str, dir| p.classify(Path::new(path), dir);
+        assert_eq!(c("real/pkg/__pycache__", true), PathClass::Hidden);
+        assert_eq!(c("real/pkg/__pycache__/m.pyc", false), PathClass::Hidden);
+        assert_eq!(c("real/pkg/m.py", false), PathClass::Redacted);
+        // The re-include keeps its order after the rewritten rule.
+        assert_eq!(c("real/pkg/open.c", false), PathClass::Visible);
+        assert_eq!(p.content_rules_for(Path::new("real/pkg/a.md")).len(), 1);
+        // The written paths still match, too.
+        assert_eq!(c("pkglink/__pycache__", true), PathClass::Hidden);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 }

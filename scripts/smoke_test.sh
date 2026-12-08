@@ -53,6 +53,12 @@ ln -s ../vendor/lic/x.c src/links/to_empty    # hidden: inside empty dir
 ln -s ../engine/core.c src/links/to_redacted  # kept: shows redacted content
 ln -s ../sub src/links/to_dir                 # kept: internal directory
 ln -s ../proj_x/algo.c src/links/to_renamed   # hidden: target text names proj_x
+# Rules written through a symlinked directory apply to the real path too.
+mkdir -p src/pylib/pkg/__pycache__
+printf 'import os\n' > src/pylib/pkg/mod.py
+printf 'TOKEN = 1\n' > src/pylib/pkg/secret.py
+printf 'pyc' > src/pylib/pkg/__pycache__/mod.pyc
+ln -s pylib/pkg src/pkglink
 
 # --- renamed entries -------------------------------------------------------
 mkdir -p src/proj_x/inner
@@ -73,10 +79,10 @@ printf 'x\n' > src/sub/falcon_util.c
 printf 'int deep;\n' > src/proj_x/inner/deep.h
 
 cat > rules.toml <<'EOF'
-hide   = [".git/", "build/"]
+hide   = [".git/", "build/", "pkglink/__pycache__/"]
 hide_names = ['(?i)falcon']
 empty  = ["vendor/lic/"]
-redact = ["engine/**", "!engine/include/**"]
+redact = ["engine/**", "!engine/include/**", "pkglink/secret.py"]
 max_scan_bytes = 2000000
 rename = ["proj_x/", "!proj_x/README"]
 
@@ -101,7 +107,7 @@ if ! mountpoint -q mnt; then echo "FAIL mount"; cat fuse.log; exit 1; fi
 # --- passthrough -----------------------------------------------------------
 # Everything except hidden entries and the renamed tree (checked separately).
 expected_listing() {
-  (cd src && find . | grep -vE '^\./(\.git|build|proj_x)(/|$)|^\./vendor/lic/|^\./links/(absolute|escape|to_hidden|to_empty|to_renamed)$' | grep -vi '/[^/]*falcon' | sort)
+  (cd src && find . | grep -vE '^\./(\.git|build|proj_x)(/|$)|^\./vendor/lic/|^\./pylib/pkg/__pycache__|^\./links/(absolute|escape|to_hidden|to_empty|to_renamed)$' | grep -vi '/[^/]*falcon' | sort)
 }
 check "listing (minus hidden)" '[ "$(expected_listing)" = "$(cd mnt && find . -not -path "./redacted-*" | sort)" ]'
 check "file content"           '[ "$(cat mnt/a.txt)" = hello ]'
@@ -132,6 +138,10 @@ done
 check "symlink kept: internal" '[ "$(readlink mnt/links/to_redacted)" = ../engine/core.c ]'
 check "symlink to redacted"    '[ "$(cat mnt/links/to_redacted)" = "/* (redacted) */" ]'
 check "symlink to dir"         '[ -f mnt/links/to_dir/main.c ]'
+check "via link: rule hides"   '[ -f mnt/pkglink/mod.py ] && ! [ -e mnt/pkglink/__pycache__ ]'
+check "via link: real path too" '! [ -e mnt/pylib/pkg/__pycache__ ] && ! ls -A mnt/pylib/pkg | grep -q pycache'
+check "via link: rule redacts" '[ "$(cat mnt/pkglink/secret.py)" = "/* (redacted) */" ] && [ "$(cat mnt/pylib/pkg/secret.py)" = "/* (redacted) */" ]'
+check "via link: rewrite logged" 'grep -q "INFO .*pattern \"pkglink/__pycache__/\" goes through a symlink; also applying \"/pylib/pkg/__pycache__/\"" fuse.log'
 check "repointed link hidden"  'ln -sfn /etc/hostname src/links/to_dir && sleep 1.2 && ! readlink mnt/links/to_dir > /dev/null 2>&1'
 
 # --- renamed entries -------------------------------------------------------
@@ -206,7 +216,7 @@ check "log refused: unlink"    'logged unlink /a.txt'
 check "log refused: rename"    'logged rename /a.txt'
 check "log refused: chmod"     'grep -E "op=\"?setattr\"? path=/a.txt .*mode=777" fuse.log | grep -q refused'
 check "log refused: symlink"   'logged symlink /l2'
-check "source untouched"       '[ "$(cat src/a.txt)" = hello ] && [ "$(ls src | wc -l)" = 10 ] && grep -q engine_secret src/engine/core.c'
+check "source untouched"       '[ "$(cat src/a.txt)" = hello ] && [ "$(ls src | wc -l)" = 12 ] && grep -q engine_secret src/engine/core.c'
 
 kill -INT "$PID"
 for _ in $(seq 25); do kill -0 "$PID" 2>/dev/null || break; sleep 0.2; done

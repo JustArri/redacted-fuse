@@ -33,7 +33,7 @@ mod attr;
 mod content;
 mod inodes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -52,7 +52,7 @@ use fuser::{
 };
 use tracing::{debug, info, trace, warn};
 
-use crate::policy::{PSEUDONYM_PREFIX, PathClass, Policy};
+use crate::policy::{PSEUDONYM_PREFIX, PathClass, Policy, SymlinkMode, resolve_link_target};
 use crate::redact::Redaction;
 use access_log::{Caller, Shown};
 use attr::{file_type, to_attr};
@@ -138,6 +138,8 @@ pub struct PassthroughFs {
     pseudonyms: Mutex<HashMap<PathBuf, PathBuf>>,
     /// Exact entry names per directory, for case-exact lookups.
     dir_names: Mutex<HashMap<PathBuf, DirNames>>,
+    /// Links already warned about for pointing outside the source.
+    external_links: Mutex<HashSet<PathBuf>>,
 }
 
 impl PassthroughFs {
@@ -154,6 +156,7 @@ impl PassthroughFs {
             next_fh: AtomicU64::new(1),
             pseudonyms: Mutex::new(HashMap::new()),
             dir_names: Mutex::new(HashMap::new()),
+            external_links: Mutex::new(HashSet::new()),
         }
     }
 
@@ -260,11 +263,39 @@ impl PassthroughFs {
             return self.policy.classify(rel, ft.is_dir());
         }
         match fs::read_link(self.real(rel)) {
-            Ok(target) => self.policy.classify_symlink(rel, &target, |t| {
-                fs::symlink_metadata(self.real(t)).is_ok_and(|m| m.is_dir())
-            }),
+            Ok(target) => {
+                let class = self.policy.classify_symlink(rel, &target, |t| {
+                    fs::symlink_metadata(self.real(t)).is_ok_and(|m| m.is_dir())
+                });
+                if class == PathClass::Visible && self.policy.symlink_mode() == SymlinkMode::All {
+                    self.warn_if_external(rel, &target);
+                }
+                class
+            }
             // Can't tell where it points: don't show it.
             Err(_) => PathClass::Hidden,
+        }
+    }
+
+    /// Warns (once per link) that the shown link at `rel` leads outside the
+    /// source, where no rule applies: the reader gets the real files.
+    fn warn_if_external(&self, rel: &Path, target: &Path) {
+        let external = match fs::canonicalize(self.real(rel)) {
+            Ok(real) => !real.starts_with(&self.root),
+            // Dangling: judge by the link text.
+            Err(_) => resolve_link_target(rel, target).is_none(),
+        };
+        if external
+            && self
+                .external_links
+                .lock()
+                .unwrap()
+                .insert(rel.to_path_buf())
+        {
+            warn!(
+                path = %Shown(rel), target = %target.display(),
+                "symlink points outside the source: no rules apply behind it (symlinks = \"all\")"
+            );
         }
     }
 
