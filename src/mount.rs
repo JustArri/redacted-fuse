@@ -6,11 +6,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use fuser::{Config, MountOption};
+use fuser::{Config, MountOption, SessionACL};
 use tracing::{info, warn};
 
 use crate::fs::PassthroughFs;
 use crate::policy::{Config as PolicyConfig, Policy};
+
+/// Who besides the mounting user may use the mount.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    /// Only the mounting user (FUSE default).
+    #[default]
+    Owner,
+    /// The mounting user and root (`allow_root`), e.g. for a Docker bind mount.
+    RootAndOwner,
+    /// Every user (`allow_other`).
+    All,
+}
 
 /// A validated source / mountpoint pair with its policy, ready to mount.
 pub struct Mount {
@@ -18,6 +30,7 @@ pub struct Mount {
     mountpoint: PathBuf,
     policy: Policy,
     threads: usize,
+    access: Access,
 }
 
 impl Mount {
@@ -72,7 +85,14 @@ impl Mount {
             mountpoint,
             policy,
             threads: threads.max(1),
+            access: Access::Owner,
         })
+    }
+
+    /// Sets who besides the mounting user may use the mount.
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
     }
 
     /// The canonical mountpoint (e.g. for a signal handler to unmount).
@@ -101,6 +121,14 @@ impl Mount {
             MountOption::NoSuid,
         ]);
         config.n_threads = Some(self.threads);
+        config.acl = match self.access {
+            Access::Owner => SessionACL::Owner,
+            Access::RootAndOwner => SessionACL::RootAndOwner,
+            Access::All => SessionACL::All,
+        };
+        if self.access != Access::Owner {
+            info!("access: {:?} (requires user_allow_other in /etc/fuse.conf)", self.access);
+        }
 
         info!(
             "mounting {:?} read-only at {:?}",

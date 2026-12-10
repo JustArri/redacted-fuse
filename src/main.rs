@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use redacted_fuse::policy::{CONFIG_HELP, write_default_config};
-use redacted_fuse::{Mount, mount_holders, unmount};
+use redacted_fuse::{Access, Mount, mount_holders, unmount};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -52,6 +52,16 @@ struct Args {
     /// Number of FUSE worker threads.
     #[arg(long, default_value_t = 4)]
     threads: usize,
+
+    /// Also let root use the mount (needed to bind it into a Docker
+    /// container). Requires `user_allow_other` in /etc/fuse.conf.
+    #[arg(long, conflicts_with = "allow_other")]
+    allow_root: bool,
+
+    /// Let every user use the mount. Requires `user_allow_other` in
+    /// /etc/fuse.conf. Files are read with the mounting user's rights.
+    #[arg(long)]
+    allow_other: bool,
 }
 
 /// How long to wait after a successful unmount for the session to end
@@ -153,7 +163,15 @@ fn main() -> Result<()> {
     let (Some(source), Some(mountpoint)) = (&args.source, &args.mountpoint) else {
         unreachable!("clap enforces SOURCE and MOUNTPOINT");
     };
-    let mount = Mount::new(source, mountpoint, args.config.as_deref(), args.threads)?;
+    let access = if args.allow_other {
+        Access::All
+    } else if args.allow_root {
+        Access::RootAndOwner
+    } else {
+        Access::Owner
+    };
+    let mount = Mount::new(source, mountpoint, args.config.as_deref(), args.threads)?
+        .with_access(access);
 
     install_signal_handler(mount.mountpoint().to_owned(), mount.fs_name())?;
 

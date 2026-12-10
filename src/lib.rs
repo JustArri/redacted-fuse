@@ -12,5 +12,5 @@ pub mod policy;
 pub mod redact;
 
 pub use fs::PassthroughFs;
-pub use mount::{Mount, mount_holders, unmount};
+pub use mount::{Access, Mount, mount_holders, unmount};
 pub use policy::{Config, Policy};
